@@ -163,6 +163,28 @@ fn r_build_g_mh_add(
     build_g_mh_add(hap1, hap2, n_alleles, weights, ref_hap1, ref_hap2)
 }
 
+/// Microhaplotype breeding values `G α` through the allele effects.
+///
+/// The first `length(alpha)` rows of `hap1` / `hap2` are the training
+/// individuals. Returns the values of all rows; see
+/// [`crate::matrix::mh_additive::mh_gebv_internal`].
+#[extendr]
+fn r_mh_gebv(
+    hap1: RMatrix<i32>,
+    hap2: RMatrix<i32>,
+    n_alleles: &[i32],
+    alpha: &[f64],
+) -> Result<Vec<f64>> {
+    // R stores matrices by column.
+    let by_col = |m: &RMatrix<i32>| ndarray::Array2::from_shape_vec(
+        (m.ncols(), m.nrows()),
+        m.data().to_vec()
+    ).map(|a| a.reversed_axes()).map_err(|e| Error::from(e.to_string()));
+    let n_alleles: Vec<usize> = n_alleles.iter().map(|&a| a as usize).collect();
+    matrix::mh_additive::mh_gebv_internal(&by_col(&hap1)?, &by_col(&hap2)?, &n_alleles, alpha)
+        .map_err(|e| Error::from(e.to_string()))
+}
+
 /// Build the pedigree numerator relationship matrix A (Henderson 1976).
 ///
 /// # Arguments
@@ -567,6 +589,7 @@ extendr_module! {
     fn r_build_g_snp_add;
     fn r_build_g_snp_dom;
     fn r_build_g_mh_add;
+    fn r_mh_gebv;
     fn r_build_a_ped;
     fn r_run_reml;
     fn r_solve_ebv;

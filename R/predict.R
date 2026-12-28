@@ -610,10 +610,8 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
       stop("'markers_new$mh_add' and 'markers_train$mh_add' required for mh_add component.")
     }
 
-    # Stack training and new individuals and call the builder of the fit, with
-    # allele frequencies from training, so coding and scale are the same.
-    # ponytail: builds the full (n_train + n_test)^2 matrix; a cross-block
-    # builder in Rust if n_test becomes large.
+    # Stack training and new individuals, so that both get the allele codes,
+    # frequencies and baselines of training, and go through the allele effects.
     tr <- markers_train$mh_add
     te <- markers_new$mh_add
     if (is.matrix(tr) || is.data.frame(tr)) {
@@ -625,6 +623,7 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
         stop("mh_add: markers_train and markers_new have different numbers of blocks.")
       }
       both   <- rbind(unname(tr), unname(te))
+      storage.mode(both) <- storage.mode(tr) <- "integer"
     } else {
       if (length(tr) != length(te) ||
           !identical(unname(lengths(tr)), unname(lengths(te)))) {
@@ -636,15 +635,13 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
     }
     if (anyNA(ids_te)) ids_te <- paste0("test_", seq_along(ids_te))
 
-    n_tr <- length(ids_tr)
-    G    <- .build_g_mh(both, ref_mh = tr)
-    G    <- G / mean(diag(G)[seq_len(n_tr)])   # the fit scales on the training trace
-    i_tr <- .match_train(names(resid), ids_tr, length(resid), "mh_add")
-    i_te <- n_tr + seq_along(ids_te)
-
-    u_te <- .blup_new(G[i_tr, i_tr, drop = FALSE], G[i_te, i_tr, drop = FALSE],
-                      u_train_list[["mh_add"]], resid,
-                      sigma2_g_list["mh_add"], sigma2_e, "mh_add")
+    i_tr  <- .match_train(names(resid), ids_tr, length(resid), "mh_add")
+    alpha <- numeric(length(ids_tr))
+    alpha[i_tr] <- as.numeric(resid) * as.numeric(sigma2_g_list["mh_add"]) / as.numeric(sigma2_e)
+    h     <- .prepare_mh_for_gwas(both, ref_mh = tr)
+    u     <- r_mh_gebv(h$hap1, h$hap2, h$n_alleles, alpha)
+    .check_train_gebv(u[i_tr], u_train_list[["mh_add"]], "mh_add")
+    u_te  <- u[length(ids_tr) + seq_along(ids_te)]
     result[["mh_add"]] <- setNames(as.numeric(u_te), ids_te)
   }
 

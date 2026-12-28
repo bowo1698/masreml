@@ -288,8 +288,12 @@ run_gwas <- function(
     .parse_mh_chr(df, chr_label)
   })
 
-  # Align IDs
   chr_ids <- parsed[[1]]$ids
+  if (!all(vapply(parsed, function(p) identical(p$ids, chr_ids), NA))) {
+    stop("[mh_add] IDs differ between chromosomes. Check input order.")
+  }
+
+  # Align IDs
   if (!is.null(ids)) {
     idx <- match(ids, chr_ids)
     parsed <- lapply(parsed, function(p) {

@@ -39,7 +39,7 @@
 //! markers. *BMC Genetics*, 16:144.
 
 use extendr_api::prelude::*;
-use ndarray::{Array1, Array2, s};
+use ndarray::{Array1, Array2, ArrayView1, s};
 use super::snp_additive::compute_gram_parallel;
 use rayon::prelude::*;
 
@@ -359,6 +359,49 @@ pub fn build_g_mh_add(
     Ok(RMatrix::new_matrix(n, n, |r, c| g_vec[r * n + c]))
 }
 
+/// Breeding values `u = W (W_tr' α) / k` through the allele effects, without
+/// forming G.
+///
+/// The first `alpha.len()` rows of `hap1` / `hap2` are the training
+/// individuals: they give the allele frequencies, the baselines and
+/// `k = tr(W_tr W_tr') / n_tr`, as in [`build_g_mh_add_internal`] on the
+/// training set. Returns `u` for all rows.
+pub fn mh_gebv_internal(
+    hap1: &Array2<i32>,
+    hap2: &Array2<i32>,
+    n_alleles_per_locus: &[usize],
+    alpha: &[f64],
+) -> StdResult<Vec<f64>, MatrixError> {
+    let (n, n_loci, n_tr) = (hap1.nrows(), hap1.ncols(), alpha.len());
+    if hap2.dim() != hap1.dim() || n_alleles_per_locus.len() != n_loci || n_tr == 0 || n_tr > n {
+        return Err(MatrixError::InvalidDimension(format!(
+            "hap1 {:?}, hap2 {:?}, {} loci, {} training individuals",
+            hap1.dim(), hap2.dim(), n_alleles_per_locus.len(), n_tr
+        )));
+    }
+    let alpha = ArrayView1::from(alpha);
+    let mut u = Array1::<f64>::zeros(n);
+    let mut trace = 0.0;
+    // Groups of loci, so that W is never held as a whole.
+    for start in (0..n_loci).step_by(200) {
+        let end = (start + 200).min(n_loci);
+        let part = |m: &Array2<i32>, rows: usize| m.slice(s![..rows, start..end]).to_owned();
+        let (w, _) = build_w_mh_internal(
+            &part(hap1, n), &part(hap2, n), &n_alleles_per_locus[start..end],
+            Some(&part(hap1, n_tr)), Some(&part(hap2, n_tr)),
+        )?;
+        let w_tr = w.slice(s![..n_tr, ..]);
+        trace += w_tr.iter().map(|v| v * v).sum::<f64>();
+        u += &w.dot(&w_tr.t().dot(&alpha));
+    }
+    if trace == 0.0 {
+        return Err(MatrixError::InvalidDimension(
+            "k_αh = 0: all loci monomorphic".to_string()
+        ));
+    }
+    Ok((u * (n_tr as f64 / trace)).to_vec())
+}
+
 /// Build the flat W_αh design matrix used by EMMAX multi-allelic
 /// GWAS.
 ///
@@ -518,6 +561,24 @@ mod tests {
         let freqs = [0.0_f64, 0.0];
         frequency_weighted_row_shrinkage(&mut w, &freqs);
         assert_eq!(w, original);
+    }
+
+    #[test]
+    fn gebv_through_allele_effects_equals_g_times_alpha() {
+        // Rows 0..4 train, rows 4..6 new (row 5 homozygous for a rare allele).
+        let h1 = array![[0, 1], [1, 0], [2, 0], [0, 1], [1, 1], [2, 0]];
+        let h2 = array![[1, 1], [0, 0], [0, 1], [0, 0], [2, 0], [2, 1]];
+        let (t1, t2) = (h1.slice(s![..4, ..]).to_owned(), h2.slice(s![..4, ..]).to_owned());
+        let alpha = [0.3, -1.2, 0.7, 0.4];
+        let u = mh_gebv_internal(&h1, &h2, &[3, 2], &alpha).unwrap();
+
+        let g = build_g_mh_add_internal(&h1, &h2, &[3, 2], None, Some(&t1), Some(&t2)).unwrap().g;
+        let k = (0..4).map(|i| g[[i, i]]).sum::<f64>() / 4.0;
+        for i in 0..6 {
+            let want = (0..4).map(|j| g[[i, j]] * alpha[j]).sum::<f64>() / k;
+            assert!((u[i] - want).abs() < 1e-12, "{} {} {}", i, u[i], want);
+        }
+        assert!(mh_gebv_internal(&h1, &h2, &[3, 2], &[1.0; 7]).is_err());
     }
 
     #[test]

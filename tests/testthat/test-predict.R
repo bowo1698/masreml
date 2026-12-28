@@ -48,6 +48,17 @@ test_that("SNP and microhaplotype marker modes give the BLUP", {
   }
 })
 
+test_that("microhaplotype prediction keeps the training codes and order", {
+  y <- trait("y_cont_qtl_mh"); m <- d$mh[tr, ]; f <- fit_quiet(y, markers = list(mh_add = m))
+  new <- function(te, tr = m) predict(f, markers_new = list(mh_add = te), markers_train = list(mh_add = tr))$GEBV
+  p <- new(d$mh[te, ])
+  expect_equal(new(d$mh[te, ], m[rev(seq_along(tr)), ]), p)
+  expect_equal(new(d$mh[te[2], , drop = FALSE]), p[2])
+  expect_equal(new(m), f$total_gebv, tolerance = 1e-6)
+  expect_error(new(d$mh[te, -(1:2)]), "different numbers of blocks")
+  expect_warning(new(d$mh[te, ], m[c(2:nrow(m), 1), ] |> `rownames<-`(rownames(m))), "does not reproduce")
+})
+
 test_that("binary traits predict on the working-response scale", {
   f <- fit_quiet(trait("y_bin_qtl_snp"), markers = list(snp_add = d$snp[tr, ]), trait = "binary")
   p <- predict(f, markers_new = list(snp_add = d$snp[tr, ]), markers_train = list(snp_add = d$snp[tr, ]))

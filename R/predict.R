@@ -496,15 +496,21 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
 #' @noRd
 .blup_new <- function(G_tr_tr, G_te_tr, u_train, resid, s2g, s2e, label) {
   alpha <- as.numeric(resid) * as.numeric(s2g) / as.numeric(s2e)
+  .check_train_gebv(G_tr_tr %*% alpha, u_train, label)
+  drop(G_te_tr %*% alpha)
+}
+
+#' Warn if the training GEBV recomputed here are not those of the fit.
+#' @noRd
+.check_train_gebv <- function(u, u_train, label) {
   u_train <- as.numeric(u_train)
-  if (max(abs(drop(G_tr_tr %*% alpha) - u_train)) > 1e-3 * max(abs(u_train), 1e-8)) {
+  if (max(abs(drop(u) - u_train)) > 1e-3 * max(abs(u_train), 1e-8)) {
     warning(sprintf(paste0(
       "[%s] The training block of the relationship matrix does not reproduce the ",
       "training GEBV: it is not the matrix used in the fit (other scale, marker ",
       "weights or allele frequencies). Predictions are not the BLUP of this fit."),
       label), call. = FALSE)
   }
-  drop(G_te_tr %*% alpha)
 }
 
 #' Positions of the fit's training individuals in `ids`. Without names on
@@ -586,15 +592,15 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
       test_ids_snp <- paste0("test_", seq_len(nrow(W_te)))
     }
 
-    # Allele freq from training, centering both
-    p_tr   <- colMeans(W_tr) / 2
-    k      <- 2 * sum(p_tr * (1 - p_tr))
-    W_tr_c <- sweep(W_tr, 2, 2 * p_tr, "-")
-    W_te_c <- sweep(W_te, 2, 2 * p_tr, "-")
-
-    u_te <- .blup_new(tcrossprod(W_tr_c) / k, tcrossprod(W_te_c, W_tr_c) / k,
-                      u_train_list[["snp_add"]], resid,
-                      sigma2_g_list["snp_add"], sigma2_e, "snp_add")
+    # Same BLUP as .blup_new(), through the marker effects b = Z_tr' alpha / k
+    # with Z = W - 2p (p from training), so G is never formed.
+    q     <- colMeans(W_tr)
+    k     <- sum(q * (1 - q / 2))
+    alpha <- as.numeric(resid) * as.numeric(sigma2_g_list["snp_add"]) / as.numeric(sigma2_e)
+    b     <- (drop(crossprod(W_tr, alpha)) - q * sum(alpha)) / k
+    gebv  <- function(W) drop(W %*% b) - sum(q * b)
+    .check_train_gebv(gebv(W_tr), u_train_list[["snp_add"]], "snp_add")
+    u_te  <- gebv(W_te)
     result[["snp_add"]] <- setNames(as.numeric(u_te), test_ids_snp)
   }
 

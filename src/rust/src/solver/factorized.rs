@@ -22,8 +22,9 @@
 //! threads can call `solve(...)` concurrently — needed by the parallel
 //! per-marker loop in EMMAX.
 
-use ndarray::{Array1, Array2};
-use ndarray_linalg::{Solve, UPLO, Diag};
+use ndarray::{Array1, Array2, Axis, ShapeBuilder};
+use ndarray::parallel::prelude::*;
+use ndarray_linalg::{Inverse, Solve, UPLO, Diag};
 use ndarray_linalg::Cholesky;
 use ndarray_linalg::SolveTriangular;
 
@@ -132,6 +133,39 @@ impl FactorizedV {
             out.column_mut(j).assign(&sol);
         }
         Ok(out)
+    }
+
+    /// Whitened markers with the fixed effects projected out.
+    ///
+    /// Returns `Z` with `Z' Z = W' P W`, where
+    /// `P = V⁻¹ − V⁻¹ X (X' V⁻¹ X)⁻¹ X' V⁻¹`, and the squared column norms
+    /// of `L⁻¹ W`, i.e. the diagonal of `W' V⁻¹ W` before the projection.
+    /// Columns are solved in groups, in parallel.
+    pub fn whiten(
+        &self,
+        w: &Array2<f64>,
+        x: &Array2<f64>,
+    ) -> StdResult<(Array2<f64>, Vec<f64>), SolverError> {
+        let half = |b: &Array2<f64>| self.l
+            .solve_triangular(UPLO::Lower, Diag::NonUnit, b)
+            .map_err(|_| SolverError::NotPositiveDefinite);
+        let c = half(x)?;
+        let ctc_inv = c.t().dot(&c).inv()
+            .map_err(|_| SolverError::NotPositiveDefinite)?;
+        let mut z = Array2::<f64>::zeros((self.n, w.ncols()).f());
+        let norms: Vec<Vec<f64>> = z
+            .axis_chunks_iter_mut(Axis(1), 64)
+            .into_par_iter()
+            .zip(w.axis_chunks_iter(Axis(1), 64).into_par_iter())
+            .map(|(mut out, wc)| {
+                let b = half(&wc.to_owned())?;
+                out.assign(&b);
+                let raw = out.axis_iter(Axis(1)).map(|v| v.dot(&v)).collect();
+                out -= &c.dot(&ctc_inv.dot(&c.t().dot(&b)));
+                Ok(raw)
+            })
+            .collect::<StdResult<_, SolverError>>()?;
+        Ok((z, norms.concat()))
     }
 
     /// Compute the REML projection `P y = V⁻¹ y − V⁻¹ X (X' V⁻¹ X)⁻¹ X' V⁻¹ y`.

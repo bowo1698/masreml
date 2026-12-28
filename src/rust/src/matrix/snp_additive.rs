@@ -30,7 +30,7 @@
 //! [`crate::matrix::compute_k`] without materialising $WW^\top$ first.
 
 use extendr_api::prelude::*;
-use ndarray::{Array2, Axis};
+use ndarray::{Array2, Axis, linalg::general_mat_mul, s};
 use ndarray::parallel::prelude::*;
 
 use super::{GMatrix, MatrixError, validate_w, StdResult};
@@ -204,28 +204,24 @@ pub fn compute_gram_parallel(w: &Array2<f64>, k: f64) -> Array2<f64> {
     let n = w.nrows();
     let mut g = Array2::<f64>::zeros((n, n));
 
-    // Calculate the lower triangle parallels per row
-    let rows: Vec<Vec<f64>> = (0..n)
+    // Lower triangle in groups of rows, then mirrored.
+    g.axis_chunks_iter_mut(Axis(0), 128)
         .into_par_iter()
-        .map(|i| {
-            (0..=i)
-                .map(|j| {
-                    let dot: f64 = w.row(i)
-                        .iter()
-                        .zip(w.row(j).iter())
-                        .map(|(a, b)| a * b)
-                        .sum();
-                    dot / k
-                })
-                .collect()
-        })
-        .collect();
-
-    // Contents of symmetric matrix
+        .enumerate()
+        .for_each(|(c, mut rows)| {
+            let lo = c * 128;
+            let hi = lo + rows.nrows();
+            general_mat_mul(
+                1.0 / k,
+                &w.slice(s![lo..hi, ..]),
+                &w.slice(s![..hi, ..]).t(),
+                0.0,
+                &mut rows.slice_mut(s![.., ..hi]),
+            );
+        });
     for i in 0..n {
-        for j in 0..=i {
-            g[[i, j]] = rows[i][j];
-            g[[j, i]] = rows[i][j];
+        for j in 0..i {
+            g[[j, i]] = g[[i, j]];
         }
     }
     g

@@ -338,7 +338,7 @@ fn r_solve_ebv(
 ///
 /// # Arguments
 ///
-/// - `w`: `(n, m)` centered SNP design matrix (VanRaden coding).
+/// - `w`: `(n, m)` SNP genotypes, raw 0/1/2 or centered.
 /// - `y`: length-`n` phenotype vector.
 /// - `x`: `(n, c)` fixed-effects design.
 /// - `sigma2_g`, `sigma2_e`: variance components from a null-model
@@ -355,10 +355,8 @@ fn r_solve_ebv(
 ///
 /// # Performance
 ///
-/// V is Cholesky-factored once. Each subsequent per-marker test
-/// solves `V⁻¹ x_j` via the cached factor in `O(n²)` instead of
-/// re-factorising in `O(n³)`. Per-marker work is parallelised over
-/// markers via Rayon.
+/// V is Cholesky-factored once. All markers are then solved against the
+/// cached factor in groups of columns, in parallel, at `O(n²)` per marker.
 #[extendr]
 fn r_run_emmax_snp(
     w: RMatrix<f64>,
@@ -418,12 +416,9 @@ fn r_run_emmax_snp(
 ///
 /// # Arguments
 ///
-/// - `w`: `(n, p)` flattened W_αh matrix where `p = Σ_b (h_b − 1)`
-///   is the total number of non-baseline microhaplotype columns
-///   across all blocks.
-/// - `block_sizes`: length-`n_blocks` integer vector with the
-///   number of non-baseline microhaplotypes per block (`h_b − 1`).
-///   Used to slice `w` into per-block sub-matrices.
+/// - `hap1`, `hap2`: `(n, n_blocks)` allele codes of the two haplotypes,
+///   0-based within each block.
+/// - `n_alleles`: number of alleles per block.
 /// - `y`, `x`, `sigma2_g`, `sigma2_e`, `g_u`: same role as in
 ///   `r_run_emmax_snp`.
 ///
@@ -462,21 +457,23 @@ fn r_run_emmax_mh(
     let y_arr = ndarray::Array1::from_vec(y.to_vec());
 
     // Parse hap1/hap2
+    // R stores matrices by column.
     let h1 = ndarray::Array2::from_shape_vec(
-        (hap1.nrows(), hap1.ncols()),
+        (hap1.ncols(), hap1.nrows()),
         hap1.data().to_vec()
-    ).map_err(|e| Error::from(e.to_string()))?;
+    ).map_err(|e| Error::from(e.to_string()))?.reversed_axes();
 
+    // R stores matrices by column.
     let h2 = ndarray::Array2::from_shape_vec(
-        (hap2.nrows(), hap2.ncols()),
+        (hap2.ncols(), hap2.nrows()),
         hap2.data().to_vec()
-    ).map_err(|e| Error::from(e.to_string()))?;
+    ).map_err(|e| Error::from(e.to_string()))?.reversed_axes();
 
     let n_alleles_usize: Vec<usize> = n_alleles.iter()
         .map(|&a| a as usize)
         .collect();
 
-    // Build W_αh flat matrix + block_sizes dari hap1/hap2
+    // Build the flat W_αh matrix + block_sizes from hap1/hap2
     let (w_mh, block_sizes) = build_w_mh_internal(&h1, &h2, &n_alleles_usize, None, None)
         .map_err(|e| Error::from(e.to_string()))?;
 

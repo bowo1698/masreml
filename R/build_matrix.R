@@ -378,14 +378,8 @@
 #' @noRd
 .reencode_hap_block <- function(h1, h2, ref_h1, ref_h2) {
   unique_alleles <- sort(unique(c(ref_h1, ref_h2)))
-  allele_map     <- setNames(seq_along(unique_alleles) - 1L,
-                              as.character(unique_alleles))
 
-  recode <- function(x) {
-    r <- allele_map[as.character(x)]
-    r[is.na(r)] <- 0L
-    as.integer(r)
-  }
+  recode <- function(x) match(x, unique_alleles, nomatch = 1L) - 1L
 
   list(
     h1        = recode(h1),

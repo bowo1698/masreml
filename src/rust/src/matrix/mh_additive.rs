@@ -29,8 +29,8 @@
 //! ## Parallelism
 //!
 //! Locus-level $W_l$ encoding is parallelised over individuals via rayon.
-//! The outer loop over loci is sequential because each locus accumulates
-//! into the shared $G$ matrix.
+//! Loci are taken in groups; the product $W W^\top$ of a group is computed in
+//! parallel over rows and added to $G$.
 //!
 //! ## Reference
 //!
@@ -39,7 +39,8 @@
 //! markers. *BMC Genetics*, 16:144.
 
 use extendr_api::prelude::*;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, s};
+use super::snp_additive::compute_gram_parallel;
 use rayon::prelude::*;
 
 use super::{GMatrix, MatrixError, StdResult};
@@ -248,75 +249,28 @@ pub fn build_g_mh_add_internal(
     // Accumulate W_αh W_αh' across all loci
     // Agh_numerator = sum over loci of (W_l * W_l')
     let mut agh_num = Array2::<f64>::zeros((n, n));
-    let mut k_total = 0.0f64;
 
-    for locus in 0..n_loci {
-        let h1_col = hap1.column(locus).to_owned();
-        let h2_col = hap2.column(locus).to_owned();
-        let n_alleles = n_alleles_per_locus[locus];
-
-        // Skip monomorphic loci
-        if n_alleles < 2 {
-            continue;
+    // Groups of loci: one product per group instead of one n x n matrix per locus.
+    let mut start = 0;
+    while start < n_loci {
+        let end = (start + 200).min(n_loci);
+        let part = |m: &Array2<i32>| m.slice(s![.., start..end]).to_owned();
+        let (mut w, sizes) = build_w_mh_internal(
+            &part(hap1), &part(hap2), &n_alleles_per_locus[start..end],
+            ref_hap1.map(part).as_ref(), ref_hap2.map(part).as_ref(),
+        )?;
+        if let Some(d) = weights {
+            let mut col = 0;
+            for (l, &size) in sizes.iter().enumerate() {
+                let scale = d[start + l].sqrt();
+                w.slice_mut(s![.., col..col + size]).mapv_inplace(|v| v * scale);
+                col += size;
+            }
         }
-
-        // Compute allele frequencies for this locus
-        let (ref_h1_col, ref_h2_col);
-        let (h1_for_freq, h2_for_freq) = if let (Some(r1), Some(r2)) = (ref_hap1, ref_hap2) {
-            ref_h1_col = r1.column(locus).to_owned();
-            ref_h2_col = r2.column(locus).to_owned();
-            (&ref_h1_col, &ref_h2_col)
-        } else {
-            (&h1_col, &h2_col)
-        };
-        let n_ref = h1_for_freq.len();
-
-        let mut counts = vec![0usize; n_alleles];
-        h1_for_freq.iter().for_each(|&a| {
-            let idx = a as usize;
-            if idx < counts.len() { counts[idx] += 1; }
-        });
-        h2_for_freq.iter().for_each(|&a| {
-            let idx = a as usize;
-            if idx < counts.len() { counts[idx] += 1; }
-        });
-        let total_alleles = (2 * n_ref) as f64;
-        let p: Vec<f64> = counts.iter()
-            .map(|&c| c as f64 / total_alleles)
-            .collect();
-
-        // Find most frequent allele to drop — from ref (training)
-        let drop_idx = counts.iter()
-            .enumerate()
-            .max_by_key(|(_, &c)| c)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-
-        // Code W_αh for this locus
-        let mut w_l = code_w_mh(&h1_col, &h2_col, &p, drop_idx);
-
-        // Sum-to-zero constraint — freqs of kept alleles (excluding drop_idx)
-        let kept_freqs: Vec<f64> = (0..p.len())
-            .filter(|&k| k != drop_idx)
-            .map(|k| p[k])
-            .collect();
-        frequency_weighted_row_shrinkage(&mut w_l, &kept_freqs);
-
-        // Scale W_l by sqrt(weight) per locus
-        // W_l_scaled = W_l * sqrt(d_l)
-        // W_l_scaled W_l_scaled' = W_l W_l' * d_l
-        // k: tr(W_scaled W_scaled') / n
-        let scale = weights.map_or(1.0, |d| d[locus].sqrt());
-        let w_l_scaled = w_l.mapv(|v| v * scale);
-
-        // Accumulate W_l_scaled * W_l_scaled'
-        let wwt = w_l_scaled.dot(&w_l_scaled.t());
-        agh_num += &wwt;
-
-        // Accumulate tr for k
-        let tr: f64 = (0..n).map(|i| wwt[[i, i]]).sum();
-        k_total += tr;
+        agh_num += &compute_gram_parallel(&w, 1.0);
+        start = end;
     }
+    let k_total = agh_num.diag().sum();
 
     if k_total == 0.0 {
         return Err(MatrixError::InvalidDimension(

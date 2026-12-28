@@ -145,6 +145,7 @@
       gebv             = gebv_list,
       total_gebv       = total_gebv,
       fixed_effects    = b_hat,
+      residuals        = setNames(as.numeric(z_init) - eta_hat, ids),
       varcomp          = list(sigma2 = sigma2, h2 = h2),
       loglik           = reml_init$loglik,
       algorithm        = paste0("Laplace-1step (", reml_init$algorithm, ")"),

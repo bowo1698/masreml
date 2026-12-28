@@ -17,8 +17,8 @@
 //! ## Algorithm
 //!
 //! 1. Initialise $\sigma^2$ from HE (or user-supplied values).
-//! 2. Compute $V$, factor it once via Cholesky.
-//! 3. Compute $P y$ and the AI matrix.
+//! 2. Factorise and invert $V$ once ([`super::RemlState`]).
+//! 3. Compute the score and the AI matrix from it.
 //! 4. Solve $\Delta = AI^{-1} \cdot \mathrm{score}$ and update $\sigma^2$.
 //! 5. Iterate until $\|\Delta\| < \mathrm{tol}$ or `max_iter`.
 //!
@@ -41,9 +41,7 @@
 use ndarray::{Array1, Array2};
 use ndarray_linalg::Solve;
 
-use super::{RemlData, RemlError, VarianceComponents, StdResult};
-use super::he_regression::compute_reml_loglik;
-use crate::utils::linalg::{compute_py, solve_matrix};
+use super::{RemlData, RemlError, RemlState, VarianceComponents, StdResult};
 
 /// Average Information REML (AI-REML)
 /// Johnson & Thompson (1995)
@@ -96,39 +94,27 @@ pub fn run_ai_reml(
     // near-quadratic convergence while avoiding the curvature
     // pathologies that derail vanilla Newton-Raphson REML.
     // ================================================================
+    let mut state = RemlState::new(data, &sigma2)?;
     for iter in 0..max_iter {
         n_iter = iter + 1;
 
-        // Build V(θ) and solve (V, X) once; both the score and AI
-        // matrix below need P = V⁻¹ − V⁻¹X (X'V⁻¹X)⁻¹ X'V⁻¹ applied
-        // to y. `compute_py` exploits a Cholesky factor cache.
-        let v = data.build_v(&sigma2);
-        let py = compute_py(&v, &data.y, &data.x)
-            .map_err(|e| RemlError::LinAlgError(e.to_string()))?;
-
-        // Score vector (gradient of REML log-likelihood w.r.t. θ).
-        // Each entry takes the form
+        // Score vector (gradient of REML log-likelihood w.r.t. θ):
         //     s_k = −½ ( tr(P G_k) − y' P G_k P y ).
-        // The trace term uses `solve_matrix` to avoid forming P explicitly.
-        let grad = compute_gradient(
-            &v, &data.x, &py, &data.g_list, n_random
-        )?;
+        let grad: Vec<f64> = state.twice_score(&data.g_list)
+            .iter().map(|s| 0.5 * s).collect();
 
         // Convergence check on the score; ‖s‖_∞ < tol means we sit on
         // the REML stationary point to first order.
         let max_grad = grad.iter().map(|g| g.abs()).fold(0.0f64, f64::max);
         if max_grad < tol {
             converged = true;
-            loglik = compute_reml_loglik(&v, &data.y, &data.x)
-                .map_err(|e| RemlError::LinAlgError(e.to_string()))?;
+            loglik = state.loglik()?;
             break;
         }
 
         // AI matrix — symmetric positive (semi-)definite at the optimum.
         // Element AI[k, l] = ½ (Py)' G_k P G_l (Py).
-        let ai = compute_ai_matrix(
-            &v, &py, &data.g_list, n_random
-        )?;
+        let ai = compute_ai_matrix(&state, &data.g_list);
 
         // Solve  AI · Δ = s  for the Newton direction. If AI is singular
         // — typically meaning two variance components are non-identifiable
@@ -146,10 +132,10 @@ pub fn run_ai_reml(
             &sigma2, &delta, tol
         )?;
 
-        // Recompute log-likelihood for monitoring / final reporting.
-        let v_new = data.build_v(&sigma2);
-        loglik = compute_reml_loglik(&v_new, &data.y, &data.x)
-            .map_err(|e| RemlError::LinAlgError(e.to_string()))?;
+        // State at the new σ²: used by the next iteration, and its
+        // log-likelihood is the one reported.
+        state = RemlState::new(data, &sigma2)?;
+        loglik = state.loglik()?;
     }
 
     Ok(VarianceComponents::new(
@@ -159,109 +145,6 @@ pub fn run_ai_reml(
         "AI",
         converged,
     ))
-}
-
-/// Compute the REML score vector `s = ∂ log L_REML / ∂ θ`.
-///
-/// # Mathematical form
-///
-/// For each genetic component `k` (one `G_k` matrix and its
-/// variance `σ²_k`):
-///
-/// ```text
-/// s_k = −½ · ( tr(P · G_k) − y' P G_k P y ).
-/// ```
-///
-/// The last entry (residual variance) replaces `G_k` with the
-/// identity `I`:
-///
-/// ```text
-/// s_e = −½ · ( tr(P) − y' P² y ).
-/// ```
-///
-/// `P = V⁻¹ − V⁻¹ X (X' V⁻¹ X)⁻¹ X' V⁻¹` is the REML projection
-/// onto the residual subspace. We never form `P` explicitly:
-/// `tr(P G) = tr(V⁻¹ G) − tr((X' V⁻¹ X)⁻¹ X' V⁻¹ G V⁻¹ X)` lets us
-/// evaluate the trace via small auxiliary solves.
-///
-/// # Algorithm
-///
-/// 1. Pre-compute `V⁻¹ X` and `X' V⁻¹ X` once outside the per-G
-///    loop (reused for every component).
-/// 2. For each `G_k`:
-///    - Solve `V⁻¹ G_k`, trace it for `tr(V⁻¹ G_k)`.
-///    - Form the correction `(X' V⁻¹ X)⁻¹ · (X' V⁻¹ G_k V⁻¹ X)`,
-///      trace it.
-///    - Subtract to get `tr(P G_k)`.
-///    - Compute `y' P G_k P y = (P y)' G_k (P y)`.
-///    - Score entry `s_k = −½ · (tr_pg − ytpgipy)`.
-/// 3. Repeat for the residual variance (`G_e = I`), needing
-///    `V⁻¹` itself and `V⁻²` (computed as `V⁻¹ · V⁻¹ X` reused).
-///
-/// # Errors
-///
-/// `RemlError::SingularAI` on any failed linear solve — typically
-/// means `V` or `(X' V⁻¹ X)` became near-singular during the
-/// iteration. The adaptive dispatcher upstream catches this and
-/// can fall back to EM-REML.
-fn compute_gradient(
-    v: &Array2<f64>,
-    x: &Array2<f64>,
-    py: &Array1<f64>,
-    g_list: &[(Array2<f64>, String)],
-    n_random: usize,
-) -> StdResult<Vec<f64>, RemlError> {
-    let mut grad = Vec::with_capacity(n_random + 1);
-    let n = v.nrows();
-
-    // Precompute V^-1 X dan (X'V^-1 X)^-1 sekali saja
-    let vinv_x = solve_matrix(v, x)
-        .map_err(|_| RemlError::SingularAI)?;
-    let xtvinvx = x.t().dot(&vinv_x);
-
-    // Gradient for each genetic component
-    for (g, _) in g_list.iter() {
-        let g_py = g.dot(py);
-        let ytpgipy = py.dot(&g_py);
-
-        // tr(V^-1 G)
-        let vinv_g = solve_matrix(v, g)
-            .map_err(|_| RemlError::SingularAI)?;
-        let tr_vinv_g: f64 = (0..n).map(|i| vinv_g[[i, i]]).sum();
-
-        // Correction: tr((X'V^-1 X)^-1 X'V^-1 G V^-1 X)
-        let vinv_g_vinv_x = vinv_g.dot(&vinv_x);
-        let xt_vinv_g_vinv_x = x.t().dot(&vinv_g_vinv_x);
-        let correction = solve_matrix(&xtvinvx, &xt_vinv_g_vinv_x)
-            .map_err(|_| RemlError::SingularAI)?;
-        let tr_correction: f64 = (0..correction.nrows())
-            .map(|i| correction[[i, i]]).sum();
-
-        // tr(P G) = tr(V^-1 G) - correction
-        let tr_pg = tr_vinv_g - tr_correction;
-        grad.push(-0.5 * (tr_pg - ytpgipy));
-    }
-
-    // Gradient for residual variance
-    // tr(P) = tr(V^-1) - tr((X'V^-1 X)^-1 X'V^-2 X)
-    let identity = Array2::<f64>::eye(n);
-    let vinv = solve_matrix(v, &identity)
-        .map_err(|_| RemlError::SingularAI)?;
-    let tr_vinv: f64 = (0..n).map(|i| vinv[[i, i]]).sum();
-
-    let vinv2_x = solve_matrix(v, &vinv_x)
-        .map_err(|_| RemlError::SingularAI)?;
-    let xt_vinv2_x = x.t().dot(&vinv2_x);
-    let correction_e = solve_matrix(&xtvinvx, &xt_vinv2_x)
-        .map_err(|_| RemlError::SingularAI)?;
-    let tr_correction_e: f64 = (0..correction_e.nrows())
-        .map(|i| correction_e[[i, i]]).sum();
-
-    let tr_p = tr_vinv - tr_correction_e;
-    let ytppy = py.dot(py);
-    grad.push(-0.5 * (tr_p - ytppy));
-
-    Ok(grad)
 }
 
 /// Compute the **average-information** (AI) matrix used as the
@@ -294,56 +177,29 @@ fn compute_gradient(
 /// 3. Fill the symmetric AI matrix entry by entry; we only compute
 ///    the lower triangle and mirror to the upper.
 ///
-/// All inner-loop work is `O(n)` vector dots; the `O(n²)` matrix
-/// operations live in step 1's solves.
+/// All work is `O(n²)`: `V⁻¹` is already in `state`.
 fn compute_ai_matrix(
-    v: &Array2<f64>,
-    py: &Array1<f64>,
+    state: &RemlState,
     g_list: &[(Array2<f64>, String)],
-    n_random: usize,
-) -> StdResult<Array2<f64>, RemlError> {
-    let n_params = n_random + 1;
+) -> Array2<f64> {
+    let py = &state.py;
+
+    // G_k Py for every component, and Py itself for the residual
+    let mut g_py: Vec<Array1<f64>> = g_list.iter().map(|(g, _)| g.dot(py)).collect();
+    g_py.push(py.clone());
+    let vinv_g_py: Vec<Array1<f64>> = g_py.iter().map(|b| state.vinv_dot(b)).collect();
+
+    let n_params = g_py.len();
     let mut ai = Array2::<f64>::zeros((n_params, n_params));
-
-    // Precompute V^-1 G_i Py for each component
-    // and Py itself for residual
-    let mut vinv_gi_py: Vec<Array1<f64>> = Vec::with_capacity(n_random);
-
-    for (g, _) in g_list.iter() {
-        let g_py = g.dot(py);
-        let v_inv_g_py = v.solve(&g_py)
-            .map_err(|_| RemlError::SingularAI)?;
-        vinv_gi_py.push(v_inv_g_py);
-    }
-
-    // V^-1 Py for residual component
-    let vinv_py = v.solve(py)
-        .map_err(|_| RemlError::SingularAI)?;
-
-    // Fill AI matrix (symmetric)
-    // Genetic-genetic block
-    for i in 0..n_random {
+    for i in 0..n_params {
         for j in 0..=i {
             // AI_ij = 0.5 * (Py)' G_i V^-1 G_j Py
-            let ai_ij = 0.5 * vinv_gi_py[j].dot(
-                &g_list[i].0.dot(py)
-            );
+            let ai_ij = 0.5 * vinv_g_py[j].dot(&g_py[i]);
             ai[[i, j]] = ai_ij;
             ai[[j, i]] = ai_ij;
         }
     }
-
-    // Genetic-residual block
-    for i in 0..n_random {
-        let ai_ie = 0.5 * vinv_gi_py[i].dot(py);
-        ai[[i, n_random]] = ai_ie;
-        ai[[n_random, i]] = ai_ie;
-    }
-
-    // Residual-residual
-    ai[[n_random, n_random]] = 0.5 * vinv_py.dot(py);
-
-    Ok(ai)
+    ai
 }
 
 /// Apply a Newton step `σ² ← σ² + step · Δ` with safeguards to keep

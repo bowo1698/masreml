@@ -104,6 +104,8 @@
 #'     \item \code{gebv}: named list of GEBV vectors per component
 #'     \item \code{total_gebv}: total GEBV (sum across components)
 #'     \item \code{fixed_effects}: fixed effect estimates
+#'     \item \code{residuals}: \eqn{y - X\hat{b} - \sum_k \hat{u}_k}, used by
+#'       \code{predict()} (binary: on the working-response scale)
 #'     \item \code{varcomp}: list with \code{sigma2} and \code{h2}
 #'     \item \code{loglik}: restricted log-likelihood
 #'     \item \code{algorithm}: REML algorithm used
@@ -307,6 +309,7 @@ masreml <- function(
   y_hat <- as.numeric(X %*% blup_result$fixed_effects) +
     as.numeric(blup_result$total_gebv)
   fit$training_metrics <- .compute_training_metrics(y, y_hat)
+  fit$residuals <- setNames(as.numeric(y) - y_hat, ids)   # used by predict()
 
   fit$runtime  <- as.numeric(timing["elapsed"])
   fit$rds_path <- .maybe_save_rds_masreml(fit, save_rds, save_path)

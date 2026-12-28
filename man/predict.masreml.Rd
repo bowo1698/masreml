@@ -14,7 +14,6 @@
   y_new = NULL,
   X_new = NULL,
   link = NULL,
-  jitter = 1e-06,
   ...
 )
 }
@@ -67,9 +66,6 @@ non-intercept fixed effects. Defaults to an intercept column of 1s.}
 \code{"logit"} (default) or \code{"probit"}. Inherited from
 \code{object$binary$link} if available.}
 
-\item{jitter}{numeric, small value added to diagonal of
-\code{G[train,train]} for numerical stability (default 1e-6).}
-
 \item{...}{ignored}
 }
 \value{
@@ -104,9 +100,13 @@ using the relationship between test and training sets. Two modes are
 supported: pre-built G matrix (full or cross-block) and raw marker data.
 }
 \details{
-The prediction formula per component k is:
-\deqn{\hat{u}_{test,k} = G_{te,tr,k} \cdot (G_{tr,tr,k} + \lambda_k I)^{-1} \cdot \hat{u}_{train,k}}
-where \eqn{\lambda_k = \sigma^2_e / \sigma^2_{g,k}}.
+New individuals get their BLUP. Per component k:
+\deqn{\hat{u}_{test,k} = \sigma^2_{g,k} \, G_{te,tr,k} \, V^{-1} (y - X\hat{b})
+  = \frac{\sigma^2_{g,k}}{\sigma^2_e} \, G_{te,tr,k} \, \hat{e}}
+where \eqn{\hat{e} = y - X\hat{b} - \sum_k \hat{u}_{train,k}} are the
+residuals stored in the fit (working-response scale for a binary trait).
+The training block of the relationship matrix must be the one used in the
+fit; a warning is given when it does not reproduce the training GEBV.
 
 For \code{markers_new} mode (SNP), the cross-G is:
 \deqn{G_{te,tr} = \frac{W_{te} W_{tr}'}{k}}

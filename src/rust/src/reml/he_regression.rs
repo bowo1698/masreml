@@ -31,16 +31,13 @@
 //!
 //! ## Numerical details
 //!
-//! Pairwise products are accumulated in parallel via rayon. The
-//! `compute_reml_loglik` helper exported from this module is reused by
-//! AI-REML and EM-REML for convergence monitoring.
+//! Pairwise products are accumulated in parallel via rayon.
 
 use ndarray::{Array1, Array2};
 use ndarray_linalg::Solve;
 use rayon::prelude::*;
 
-use super::{RemlData, RemlError, VarianceComponents, StdResult};
-use crate::utils::linalg::{log_det_cholesky, compute_py, solve_matrix};
+use super::{RemlData, RemlError, RemlState, VarianceComponents, StdResult};
 
 /// Haseman-Elston (HE) regression for variance component estimation
 ///
@@ -83,36 +80,10 @@ pub fn run_he_regression(
     //     Z[(i,j), :] = [1,  K_1[i,j],  K_2[i,j],  ...,  K_K[i,j]]
     //
     // The intercept column absorbs μ; columns 1..K give the per-
-    // component slopes that OLS will return as h² estimates.
+    // component slopes that OLS will return as h² estimates. Only
+    // Z'Z and Z'r are needed, so Z and r are never stored.
     // ============================================================
-    let n_pairs = n * (n - 1) / 2;
-    let n_cols = n_random + 1; // intercept + one per G matrix
-
-    // Build pairs in parallel
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|i| (i+1..n).map(move |j| (i, j)))
-        .collect();
-
-    // Response: r_ij = y_hat_i * y_hat_j
-    let r: Vec<f64> = pairs.par_iter()
-        .map(|&(i, j)| y_hat[i] * y_hat[j])
-        .collect();
-
-    // Design matrix Z: [1, K1_ij, K2_ij, ...]
-    let z_data: Vec<f64> = pairs.par_iter()
-        .flat_map(|&(i, j)| {
-            let mut row = vec![1.0f64]; // intercept
-            for (g, _) in &data.g_list {
-                row.push(g[[i, j]]);
-            }
-            row
-        })
-        .collect();
-
-    let z = Array2::from_shape_vec((n_pairs, n_cols), z_data)
-        .map_err(|e| RemlError::LinAlgError(e.to_string()))?;
-
-    let r_arr = Array1::from_vec(r);
+    let (ztz, ztr) = he_normal_equations(&data.g_list, &y_hat);
 
     // ============================================================
     // Step 3 — Closed-form OLS solution.
@@ -126,9 +97,6 @@ pub fn run_he_regression(
     // both an additive and a pedigree component when the pedigree is
     // saturated) and signals an identifiability problem upstream.
     // ============================================================
-    let ztz = z.t().dot(&z);
-    let ztr = z.t().dot(&r_arr);
-
     let beta = ztz.solve(&ztr)
         .map_err(|_| RemlError::SingularAI)?;
 
@@ -167,8 +135,7 @@ pub fn run_he_regression(
     sigma2.push(var_yhat * h2_e);
 
     // Compute approximate log-likelihood at HE estimates
-    let v = data.build_v(&sigma2);
-    let loglik = compute_reml_loglik(&v, &data.y, &data.x)?;
+    let loglik = RemlState::new(data, &sigma2)?.loglik()?;
 
     Ok(VarianceComponents::new(
         sigma2,
@@ -177,6 +144,45 @@ pub fn run_he_regression(
         "HE",
         true,
     ))
+}
+
+/// `Z'Z` and `Z'r` of the HE regression, summed over all pairs `i < j`
+/// without storing them (they would take `(K + 2) / 2` matrices of n × n).
+///
+/// One partial sum per column `j` (the G matrices from R are
+/// column-major), added up in order: the digits do not depend on the
+/// number of threads.
+fn he_normal_equations(
+    g_list: &[(Array2<f64>, String)],
+    y_hat: &Array1<f64>,
+) -> (Array2<f64>, Array1<f64>) {
+    let c = g_list.len() + 1; // intercept + one per G matrix
+
+    // upper triangle of [Z'Z | Z'r]
+    let parts: Vec<Array2<f64>> = (0..y_hat.len())
+        .into_par_iter()
+        .map(|j| {
+            let g_j: Vec<_> = g_list.iter().map(|(g, _)| g.column(j)).collect();
+            let mut sums = Array2::<f64>::zeros((c, c + 1));
+            let mut row = vec![1.0f64; c + 1]; // [1, K1_ij, K2_ij, ..., r_ij]
+            for i in 0..j {
+                for (z, g) in row[1..c].iter_mut().zip(&g_j) {
+                    *z = g[i];
+                }
+                row[c] = y_hat[i] * y_hat[j];
+                for a in 0..c {
+                    for b in a..=c {
+                        sums[[a, b]] += row[a] * row[b];
+                    }
+                }
+            }
+            sums
+        })
+        .collect();
+    let sums = parts.iter().fold(Array2::<f64>::zeros((c, c + 1)), |acc, p| acc + p);
+
+    let ztz = Array2::from_shape_fn((c, c), |(a, b)| sums[[a.min(b), a.max(b)]]);
+    (ztz, sums.column(c).to_owned())
 }
 
 /// Adjust phenotype for fixed effects via OLS projection
@@ -197,28 +203,28 @@ fn adjust_fixed_effects(
     Ok(y - &x.dot(&b_hat))
 }
 
-/// Compute restricted log-likelihood
-/// lnL = -0.5 * (log|V| + log|X'V^-1 X| + y'Py)
-pub fn compute_reml_loglik(
-    v: &Array2<f64>,
-    y: &Array1<f64>,
-    x: &Array2<f64>,
-) -> StdResult<f64, RemlError> {
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let log_det_v = log_det_cholesky(v)
-        .map_err(|e| RemlError::LinAlgError(e.to_string()))?;
+    #[test]
+    fn normal_equations_match_the_explicit_design() {
+        let n = 7;
+        let g = |a: f64| Array2::from_shape_fn((n, n), |(i, j)| {
+            ((i.min(j) as f64 + 1.0) * a + i.max(j) as f64).sin()
+        });
+        let g_list = vec![(g(0.7), "a".to_string()), (g(1.9), "b".to_string())];
+        let y = Array1::from_shape_fn(n, |i| (i as f64 * 1.3).cos());
 
-    let py = compute_py(v, y, x)
-        .map_err(|e| RemlError::LinAlgError(e.to_string()))?;
+        // Z and r written out pair by pair
+        let pairs: Vec<(usize, usize)> = (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))).collect();
+        let z = Array2::from_shape_fn((pairs.len(), 3), |(p, k)| {
+            if k == 0 { 1.0 } else { g_list[k - 1].0[[pairs[p].0, pairs[p].1]] }
+        });
+        let r = Array1::from_shape_fn(pairs.len(), |p| y[pairs[p].0] * y[pairs[p].1]);
 
-    let ytpy = y.dot(&py);
-
-    // log|X'V^-1 X|: solve V * phi1 = X column by column
-    let phi1 = solve_matrix(v, x)
-        .map_err(|e| RemlError::LinAlgError(e.to_string()))?;
-    let xtvinvx = x.t().dot(&phi1);
-    let log_det_xtvinvx = log_det_cholesky(&xtvinvx)
-        .map_err(|e| RemlError::LinAlgError(e.to_string()))?;
-
-    Ok(-0.5 * (log_det_v + log_det_xtvinvx + ytpy))
+        let (ztz, ztr) = he_normal_equations(&g_list, &y);
+        assert!((&ztz - &z.t().dot(&z)).iter().all(|e| e.abs() < 1e-12));
+        assert!((&ztr - &z.t().dot(&r)).iter().all(|e| e.abs() < 1e-12));
+    }
 }

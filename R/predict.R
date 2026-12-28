@@ -43,8 +43,6 @@
 #' @param link character, link function for binary trait prediction:
 #'   \code{"logit"} (default) or \code{"probit"}. Inherited from
 #'   \code{object$binary$link} if available.
-#' @param jitter numeric, small value added to diagonal of
-#'   \code{G[train,train]} for numerical stability (default 1e-6).
 #' @param ... ignored
 #'
 #' @return list of class \code{"masreml_pred"}. Field names are aligned
@@ -73,9 +71,13 @@
 #'   }
 #'
 #' @details
-#' The prediction formula per component k is:
-#' \deqn{\hat{u}_{test,k} = G_{te,tr,k} \cdot (G_{tr,tr,k} + \lambda_k I)^{-1} \cdot \hat{u}_{train,k}}
-#' where \eqn{\lambda_k = \sigma^2_e / \sigma^2_{g,k}}.
+#' New individuals get their BLUP. Per component k:
+#' \deqn{\hat{u}_{test,k} = \sigma^2_{g,k} \, G_{te,tr,k} \, V^{-1} (y - X\hat{b})
+#'   = \frac{\sigma^2_{g,k}}{\sigma^2_e} \, G_{te,tr,k} \, \hat{e}}
+#' where \eqn{\hat{e} = y - X\hat{b} - \sum_k \hat{u}_{train,k}} are the
+#' residuals stored in the fit (working-response scale for a binary trait).
+#' The training block of the relationship matrix must be the one used in the
+#' fit; a warning is given when it does not reproduce the training GEBV.
 #'
 #' For \code{markers_new} mode (SNP), the cross-G is:
 #' \deqn{G_{te,tr} = \frac{W_{te} W_{tr}'}{k}}
@@ -139,7 +141,6 @@ predict.masreml <- function(
     y_new         = NULL,
     X_new         = NULL,
     link          = NULL,
-    jitter        = 1e-6,
     ...
 ) {
   # ── Inherit link from binary fit ──────────────────────────
@@ -159,6 +160,7 @@ predict.masreml <- function(
   sigma2_g_list <- sigma2[g_names]        # per component
 
   mu_fixed <- object$fixed_effects[1]     # intercept (mu_hat)
+  resid    <- object$residuals            # y - Xb - sum(u), order of the fit
 
   # ── Determine mode ────────────────────────────────────────
   use_G_full      <- !is.null(G_full)
@@ -200,6 +202,11 @@ predict.masreml <- function(
       ),
       class = "masreml_pred"
     ))
+  }
+
+  if (is.null(resid)) {
+    stop("This fit has no 'residuals' (made by an older masreml). ",
+         "Refit the model to predict new individuals.")
   }
 
   # ── Validate train_ids ────────────────────────────────────
@@ -268,11 +275,11 @@ predict.masreml <- function(
       G_full        = G_full,
       g_names       = g_names,
       u_train_list  = u_train_list,
+      resid         = resid,
       train_ids     = train_ids,
       test_ids      = test_ids,
       sigma2_g_list = sigma2_g_list,
-      sigma2_e      = sigma2_e,
-      jitter        = jitter
+      sigma2_e      = sigma2_e
     )
   }
 
@@ -283,9 +290,9 @@ predict.masreml <- function(
       markers_train = markers_train,
       g_names       = g_names,
       u_train_list  = u_train_list,
+      resid         = resid,
       sigma2_g_list = sigma2_g_list,
-      sigma2_e      = sigma2_e,
-      jitter        = jitter
+      sigma2_e      = sigma2_e
     )
     # Infer test_ids
     test_ids <- names(gebv_test_list[[g_names[1]]])
@@ -483,47 +490,68 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
 # Internal helpers
 # ============================================================
 
+#' BLUP of new individuals for one component: s2g * G_te,tr * V^-1 (y - Xb).
+#' V^-1 (y - Xb) = resid / s2e, so no system has to be solved here. (Solving
+#' (G_tr,tr + lambda I) x = u_train instead would shrink u_train a second time.)
+#' @noRd
+.blup_new <- function(G_tr_tr, G_te_tr, u_train, resid, s2g, s2e, label) {
+  alpha <- as.numeric(resid) * as.numeric(s2g) / as.numeric(s2e)
+  u_train <- as.numeric(u_train)
+  if (max(abs(drop(G_tr_tr %*% alpha) - u_train)) > 1e-3 * max(abs(u_train), 1e-8)) {
+    warning(sprintf(paste0(
+      "[%s] The training block of the relationship matrix does not reproduce the ",
+      "training GEBV: it is not the matrix used in the fit (other scale, marker ",
+      "weights or allele frequencies). Predictions are not the BLUP of this fit."),
+      label), call. = FALSE)
+  }
+  drop(G_te_tr %*% alpha)
+}
+
+#' Positions of the fit's training individuals in `ids`. Without names on
+#' either side the order is taken to be that of the fit.
+#' @noRd
+.match_train <- function(fit_ids, ids, n_fit, label) {
+  if (length(ids) != n_fit) {
+    stop(sprintf("[%s] %d training individuals given, the fit used %d.",
+                 label, length(ids), n_fit))
+  }
+  if (is.null(fit_ids) || anyNA(ids)) return(seq_len(n_fit))
+  idx <- match(fit_ids, ids)
+  if (anyNA(idx)) {
+    stop(sprintf("[%s] Training individuals of the fit not found: %s",
+                 label, paste(head(fit_ids[is.na(idx)], 5), collapse = ", ")))
+  }
+  idx
+}
+
 #' @noRd
 .predict_from_G_full <- function(
-    G_full, g_names, u_train_list, train_ids, test_ids,
-    sigma2_g_list, sigma2_e, jitter
+    G_full, g_names, u_train_list, resid, train_ids, test_ids,
+    sigma2_g_list, sigma2_e
 ) {
+  # training IDs in the order of the fit
+  tr <- train_ids[.match_train(names(resid), train_ids, length(resid), "train_ids")]
   lapply(setNames(g_names, g_names), function(nm) {
     G    <- G_full[[nm]]
-    u_tr <- u_train_list[[nm]][train_ids]
-    sg   <- sigma2_g_list[nm]
-    lambda <- sigma2_e / sg
-
-    G_tr_tr <- G[train_ids, train_ids, drop = FALSE]
-    G_te_tr <- G[test_ids,  train_ids, drop = FALSE]
-
-    # Ridge regularisation for numerical stability
-    diag(G_tr_tr) <- diag(G_tr_tr) + jitter
-
-    # Solve: (G_tr_tr + lambda*I) x = u_tr
-    # => x = solve(G_tr_tr + lambda*I, u_tr)
-    M <- G_tr_tr + diag(lambda, nrow(G_tr_tr))
-    x <- tryCatch(
-      solve(M, u_tr),
-      error = function(e) {
-        # Fallback: increase jitter and retry
-        M2 <- G_tr_tr + diag(lambda + 1e-4, nrow(G_tr_tr))
-        solve(M2, u_tr)
-      }
-    )
-
-    u_te <- as.vector(G_te_tr %*% x)
-    names(u_te) <- test_ids
-    u_te
+    u_te <- .blup_new(G[tr, tr, drop = FALSE], G[test_ids, tr, drop = FALSE],
+                      u_train_list[[nm]], resid, sigma2_g_list[nm], sigma2_e, nm)
+    setNames(as.numeric(u_te), test_ids)
   })
 }
 
 #' @noRd
 .predict_from_markers <- function(
     markers_new, markers_train, g_names,
-    u_train_list, sigma2_g_list, sigma2_e, jitter
+    u_train_list, resid, sigma2_g_list, sigma2_e
 ) {
+  unsupported <- setdiff(g_names, c("snp_add", "mh_add"))
+  if (length(unsupported) > 0) {
+    stop(sprintf("'markers_new' does not support component(s) %s. Use 'G_full'.",
+                 paste(unsupported, collapse = ", ")))
+  }
+
   result <- list()
+  or_na  <- function(ids, n) if (is.null(ids)) rep(NA_character_, n) else ids
 
   # ── SNP additive ──────────────────────────────────────────
   if ("snp_add" %in% g_names) {
@@ -531,14 +559,18 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
       stop("'markers_new$snp_add' and 'markers_train$snp_add' required for snp_add component.")
     }
 
-    W_tr <- markers_train$snp_add
-    W_te <- markers_new$snp_add
-
-    # Validate and convert
-    if (is.data.frame(W_tr)) W_tr <- as.matrix(W_tr[, -1])
-    if (is.data.frame(W_te)) W_te <- as.matrix(W_te[, -1])
-    storage.mode(W_tr) <- "double"
-    storage.mode(W_te) <- "double"
+    # A data.frame holds the ID in its first column
+    to_matrix <- function(w) {
+      if (is.data.frame(w)) {
+        ids <- as.character(w[[1]])
+        w   <- as.matrix(w[, -1, drop = FALSE])
+        rownames(w) <- ids
+      }
+      storage.mode(w) <- "double"
+      w
+    }
+    W_tr <- to_matrix(markers_train$snp_add)
+    W_te <- to_matrix(markers_new$snp_add)
 
     if (ncol(W_tr) != ncol(W_te)) {
       stop(sprintf(
@@ -546,6 +578,8 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
         ncol(W_tr), ncol(W_te)
       ))
     }
+    W_tr <- W_tr[.match_train(names(resid), or_na(rownames(W_tr), nrow(W_tr)),
+                              length(resid), "snp_add"), , drop = FALSE]
 
     test_ids_snp <- rownames(W_te)
     if (is.null(test_ids_snp)) {
@@ -553,31 +587,15 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
     }
 
     # Allele freq from training, centering both
-    p_tr <- colMeans(W_tr) / 2
-    k    <- 2 * sum(p_tr * (1 - p_tr))
-
+    p_tr   <- colMeans(W_tr) / 2
+    k      <- 2 * sum(p_tr * (1 - p_tr))
     W_tr_c <- sweep(W_tr, 2, 2 * p_tr, "-")
     W_te_c <- sweep(W_te, 2, 2 * p_tr, "-")
 
-    # G_tr_tr and cross-G
-    n_tr    <- nrow(W_tr_c)
-    G_tr_tr <- tcrossprod(W_tr_c) / k
-    G_te_tr <- tcrossprod(W_te_c, W_tr_c) / k
-
-    u_tr   <- u_train_list[["snp_add"]]
-    sg     <- sigma2_g_list["snp_add"]
-    lambda <- sigma2_e / sg
-
-    diag(G_tr_tr) <- diag(G_tr_tr) + jitter
-    M  <- G_tr_tr + diag(lambda, n_tr)
-    x  <- tryCatch(
-      solve(M, u_tr),
-      error = function(e) solve(M + diag(1e-4, n_tr), u_tr)
-    )
-
-    u_te <- as.vector(G_te_tr %*% x)
-    names(u_te) <- test_ids_snp
-    result[["snp_add"]] <- u_te
+    u_te <- .blup_new(tcrossprod(W_tr_c) / k, tcrossprod(W_te_c, W_tr_c) / k,
+                      u_train_list[["snp_add"]], resid,
+                      sigma2_g_list["snp_add"], sigma2_e, "snp_add")
+    result[["snp_add"]] <- setNames(as.numeric(u_te), test_ids_snp)
   }
 
   # ── MH additive ──────────────────────────────────────────
@@ -586,141 +604,45 @@ evaluate_prediction <- function(gebv, y, h2 = NULL, tbv = NULL,
       stop("'markers_new$mh_add' and 'markers_train$mh_add' required for mh_add component.")
     }
 
-    # Parse hap matrices for train and test
-    parsed_tr <- .parse_mh_all_chr(markers_train$mh_add)
-    parsed_te <- .parse_mh_all_chr(markers_new$mh_add)
-
-    hap1_tr <- parsed_tr$hap1
-    hap2_tr <- parsed_tr$hap2
-    hap1_te <- parsed_te$hap1
-    hap2_te <- parsed_te$hap2
-    test_ids_mh <- parsed_te$ids
-
-    n_blocks <- ncol(hap1_tr)
-    if (ncol(hap1_te) != n_blocks) {
-      stop(sprintf(
-        "mh_add: markers_train has %d blocks, markers_new has %d blocks.",
-        n_blocks, ncol(hap1_te)
-      ))
+    # Stack training and new individuals and call the builder of the fit, with
+    # allele frequencies from training, so coding and scale are the same.
+    # ponytail: builds the full (n_train + n_test)^2 matrix; a cross-block
+    # builder in Rust if n_test becomes large.
+    tr <- markers_train$mh_add
+    te <- markers_new$mh_add
+    if (is.matrix(tr) || is.data.frame(tr)) {
+      tr     <- as.matrix(tr)
+      te     <- as.matrix(te)
+      ids_tr <- or_na(rownames(tr), nrow(tr))
+      ids_te <- or_na(rownames(te), nrow(te))
+      if (ncol(tr) != ncol(te)) {
+        stop("mh_add: markers_train and markers_new have different numbers of blocks.")
+      }
+      both   <- rbind(unname(tr), unname(te))
+    } else {
+      if (length(tr) != length(te) ||
+          !identical(unname(lengths(tr)), unname(lengths(te)))) {
+        stop("mh_add: markers_train and markers_new have different numbers of blocks.")
+      }
+      ids_tr <- as.character(tr[[1]][[1]])
+      ids_te <- as.character(te[[1]][[1]])
+      both   <- Map(function(a, b) rbind(a, setNames(b, names(a))), tr, te)
     }
+    if (anyNA(ids_te)) ids_te <- paste0("test_", seq_along(ids_te))
 
-    # Build W_ah matrices for train and test using training allele freqs
-    W_tr_mh <- .build_wah_from_hap(hap1_tr, hap2_tr, ref_hap1 = NULL, ref_hap2 = NULL)
-    W_te_mh <- .build_wah_from_hap(hap1_te, hap2_te,
-                                    ref_hap1 = hap1_tr, ref_hap2 = hap2_tr)
+    n_tr <- length(ids_tr)
+    G    <- .build_g_mh(both, ref_mh = tr)
+    G    <- G / mean(diag(G)[seq_len(n_tr)])   # the fit scales on the training trace
+    i_tr <- .match_train(names(resid), ids_tr, length(resid), "mh_add")
+    i_te <- n_tr + seq_along(ids_te)
 
-    n_tr    <- nrow(W_tr_mh)
-    k_mh    <- ncol(W_tr_mh)  # already normalised inside .build_wah_from_hap
-    G_tr_tr <- tcrossprod(W_tr_mh) / k_mh
-    G_te_tr <- tcrossprod(W_te_mh, W_tr_mh) / k_mh
-
-    u_tr   <- u_train_list[["mh_add"]]
-    sg     <- sigma2_g_list["mh_add"]
-    lambda <- sigma2_e / sg
-
-    diag(G_tr_tr) <- diag(G_tr_tr) + jitter
-    M  <- G_tr_tr + diag(lambda, n_tr)
-    x  <- tryCatch(
-      solve(M, u_tr),
-      error = function(e) solve(M + diag(1e-4, n_tr), u_tr)
-    )
-
-    u_te <- as.vector(G_te_tr %*% x)
-    names(u_te) <- test_ids_mh
-    result[["mh_add"]] <- u_te
-  }
-
-  if (length(result) == 0) {
-    stop("No recognised marker components found. Check names of markers_new.")
+    u_te <- .blup_new(G[i_tr, i_tr, drop = FALSE], G[i_te, i_tr, drop = FALSE],
+                      u_train_list[["mh_add"]], resid,
+                      sigma2_g_list["mh_add"], sigma2_e, "mh_add")
+    result[["mh_add"]] <- setNames(as.numeric(u_te), ids_te)
   }
 
   result
-}
-
-#' Parse multi-allelic hap list into stacked hap1/hap2 matrices
-#' @noRd
-.parse_mh_all_chr <- function(mh_list) {
-  parsed <- lapply(seq_along(mh_list), function(k) {
-    df  <- mh_list[[k]]
-    chr <- if (!is.null(names(mh_list))) names(mh_list)[k] else paste0("chr", k)
-    .parse_mh_chr(df, chr)
-  })
-  ids      <- parsed[[1]]$ids
-  hap1_all <- do.call(cbind, lapply(parsed, `[[`, "hap1"))
-  hap2_all <- do.call(cbind, lapply(parsed, `[[`, "hap2"))
-  n_alleles_all <- unlist(lapply(parsed, `[[`, "n_alleles"))
-  list(ids = ids, hap1 = hap1_all, hap2 = hap2_all, n_alleles = n_alleles_all)
-}
-
-#' Build W_ah matrix from hap1/hap2 using training allele frequencies
-#'
-#' Implements Da (2015) W_ah coding:
-#'   z_ah = x_ah - 2*p_ah
-#' where p_ah = freq of allele a at block h, estimated from training.
-#' Most frequent allele per block is dropped (reference allele).
-#'
-#' @param hap1 integer matrix (n x n_blocks), strand 1 allele codes (0-based)
-#' @param hap2 integer matrix (n x n_blocks), strand 2 allele codes (0-based)
-#' @param ref_hap1 training hap1 for allele frequency estimation (NULL = use hap1)
-#' @param ref_hap2 training hap2 for allele frequency estimation (NULL = use hap2)
-#' @return numeric matrix W_ah (n x n_cols_after_dropping_ref)
-#' @noRd
-.build_wah_from_hap <- function(hap1, hap2, ref_hap1 = NULL, ref_hap2 = NULL) {
-
-  n_blocks <- ncol(hap1)
-
-  # Reference for freq estimation: training data
-  ref1 <- if (is.null(ref_hap1)) hap1 else ref_hap1
-  ref2 <- if (is.null(ref_hap2)) hap2 else ref_hap2
-
-  W_list <- vector("list", n_blocks)
-
-  for (b in seq_len(n_blocks)) {
-    # All alleles at block b from training (0-based codes)
-    alleles_ref <- c(ref1[, b], ref2[, b])
-    alleles_new <- c(hap1[, b], hap2[, b])
-    unknown <- setdiff(unique(alleles_new), all_codes)
-    if (length(unknown) > 0) {
-      warning(sprintf("Block %d: test alleles not seen in training: %s. Coded as 0.",
-                      b, paste(unknown, collapse = ", ")))
-    }
-
-    all_codes <- sort(unique(alleles_ref))
-    n_alleles <- length(all_codes)
-
-    if (n_alleles < 2) {
-      # Monomorphic block: skip (contributes zero W columns)
-      next
-    }
-
-    # Allele frequencies from training
-    tbl   <- tabulate(alleles_ref + 1L, nbins = max(alleles_ref) + 1L)
-    freqs <- tbl[all_codes + 1L] / sum(tbl[all_codes + 1L])
-
-    # Drop most frequent allele (reference)
-    ref_allele <- all_codes[which.max(freqs)]
-    keep_codes <- all_codes[all_codes != ref_allele]
-    keep_freqs <- freqs[all_codes != ref_allele]
-
-    # Allele count matrix for new individuals (diploid)
-    # x_ah = count of allele a at block h for individual i
-    for (ki in seq_along(keep_codes)) {
-      a    <- keep_codes[ki]
-      p_a  <- keep_freqs[ki]
-      x_ah <- as.integer(hap1[, b] == a) + as.integer(hap2[, b] == a)
-      z_ah <- x_ah - 2 * p_a
-      W_list[[b]] <- cbind(W_list[[b]], z_ah)
-    }
-  }
-
-  # Remove NULL entries (monomorphic blocks)
-  W_list <- Filter(Negate(is.null), W_list)
-
-  if (length(W_list) == 0) {
-    stop("All MH blocks are monomorphic — cannot build W_ah matrix.")
-  }
-
-  do.call(cbind, W_list)
 }
 
 #' Print method for masreml_pred

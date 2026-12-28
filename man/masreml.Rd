@@ -107,6 +107,8 @@ Object of class \code{"masreml"} with elements:
 \item \code{gebv}: named list of GEBV vectors per component
 \item \code{total_gebv}: total GEBV (sum across components)
 \item \code{fixed_effects}: fixed effect estimates
+\item \code{residuals}: \eqn{y - X\hat{b} - \sum_k \hat{u}_k}, used by
+\code{predict()} (binary: on the working-response scale)
 \item \code{varcomp}: list with \code{sigma2} and \code{h2}
 \item \code{loglik}: restricted log-likelihood
 \item \code{algorithm}: REML algorithm used
